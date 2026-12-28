@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teleprompter</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #000; color: #fff; font: 16px system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px; background: #111; }
+  button { background: #2a2a2a; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font: inherit; cursor: pointer; }
+  select { background: #2a2a2a; color: #fff; border: 0; border-radius: 6px; padding: 8px; font: inherit; }
+  button.on { background: #c62828; }
+  #status { color: #aaa; margin-left: auto; }
+  #editor { flex: 1; margin: 10px; background: #111; color: #fff; border: 1px solid #333; border-radius: 8px; padding: 14px; font: 18px/1.5 system-ui, sans-serif; resize: none; }
+  #view { flex: 1; overflow-y: auto; padding: 30vh 2vw 60vh; font-size: var(--size, 46px); line-height: 1.45; scroll-behavior: smooth; }
+  #view p { width: var(--col, 50%); margin: 0 auto 1em; }
+  #view.left p { margin-left: 0; }
+  #view.right p { margin-right: 0; }
+  #view.full p { width: 100%; }
+  #view span { cursor: pointer; }
+  #view span.read { color: #555; }
+  #view span.current { color: #000; background: #ffd54f; border-radius: 6px; }
+  #view.mirror { transform: scaleX(-1); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <button id="mic">▶ Escuchar (espacio)</button>
+  <button id="restart">↺ Inicio (R)</button>
+  <button id="edit">✎ Editar texto</button>
+  <button id="smaller">A−</button>
+  <button id="bigger">A+</button>
+  <button id="mirror">⇋ Espejo</button>
+  <select id="place" title="Posición del texto">
+    <option value="left">Texto a la izquierda</option>
+    <option value="center">Texto al centro</option>
+    <option value="right">Texto a la derecha</option>
+    <option value="full">De lado a lado</option>
+  </select>
+  <button id="narrower" title="Columna más angosta">→←</button>
+  <button id="wider" title="Columna más ancha">←→</button>
+  <span id="status">Listo</span>
+</header>
+<textarea id="editor" hidden placeholder="Pegue aquí su texto. Deje una línea en blanco entre bloques."></textarea>
+<main id="view"></main>
+
+<script src="follow.js"></script>
+<script src="guion.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const sample = window.GUION || `Este es un texto de ejemplo. Pulse Escuchar y léalo en voz alta: la palabra resaltada avanzará con usted.
+
+Si improvisa o hace un comentario fuera del texto, el teleprompter espera. Cuando vuelva al guion, sigue desde donde iba.
+
+Para usar su propio texto, pulse Editar texto, péguelo y deje una línea en blanco entre cada bloque.`;
+
+let text = localStorage.getItem('tp.text') || sample;
+let size = +localStorage.getItem('tp.size') || 46;
+let place = localStorage.getItem('tp.place') || 'center';
+let col = +localStorage.getItem('tp.col') || 50;
+let script = [], spans = [], pos = 0, listening = false, rec = null, floor = 0;
+
+function render() {
+  $('view').innerHTML = '';
+  script = []; spans = [];
+  for (const block of text.split(/\n\s*\n/)) {
+    const p = document.createElement('p');
+    for (const word of block.split(/\s+/).filter(Boolean)) {
+      const span = document.createElement('span');
+      span.textContent = word;
+      const n = Follow.normalize(word);
+      if (n) {
+        const i = script.push(n) - 1;
+        spans.push(span);
+        span.onclick = () => { floor = Infinity; move(i); restartRecognition(); };
+      }
+      p.append(span, ' ');
+    }
+    $('view').append(p);
+  }
+  move(0);
+}
+
+function move(to) {
+  pos = Math.max(0, Math.min(to, script.length));
+  spans.forEach((s, i) => s.className = i < pos ? 'read' : i === pos ? 'current' : '');
+  const target = spans[pos] || spans[spans.length - 1];
+  if (target) $('view').scrollTop = target.offsetTop - $('view').offsetTop - $('view').clientHeight * 0.3;
+}
+
+function layout() {
+  const view = $('view');
+  view.classList.remove('left', 'center', 'right', 'full');
+  view.classList.add(place);
+  view.style.setProperty('--col', col + '%');
+  $('place').value = place;
+  $('narrower').disabled = $('wider').disabled = place === 'full';
+  localStorage.setItem('tp.place', place);
+  localStorage.setItem('tp.col', col);
+  move(pos);
+}
+
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+function createRecognition() {
+  const r = new Recognition();
+  r.lang = 'es-CR';
+  r.continuous = true;
+  r.interimResults = true;
+  r.onresult = e => {
+    if (r !== rec) return;
+    let heard = '';
+    for (let i = Math.max(0, e.results.length - 3); i < e.results.length; i++) heard += ' ' + e.results[i][0].transcript;
+    const words = Follow.tokens(heard);
+    $('status').textContent = '🎙 ' + words.slice(-6).join(' ');
+    const next = Follow.follow(script, pos, words);
+    if (next !== pos) move(next);
+  };
+  r.onerror = e => {
+    if (e.error === 'no-speech' || e.error === 'aborted') return;
+    $('status').textContent = e.error === 'not-allowed' ? 'Permita el micrófono para este sitio'
+      : e.error === 'network' ? 'Sin conexión con el reconocimiento de voz' : 'Error: ' + e.error;
+    if (e.error !== 'network') setListening(false);
+  };
+  // The browser stops after a pause; start again while the user still wants to listen.
+  r.onend = () => { if (r === rec && listening) setTimeout(() => { if (r === rec && listening) r.start(); }, 250); };
+  return r;
+}
+
+function restartRecognition() {
+  if (!listening) return;
+  rec.abort();
+  rec = createRecognition();
+  rec.start();
+}
+
+function setListening(on) {
+  if (!Recognition) { $('status').textContent = 'Abra esta página en Chrome o Edge'; return; }
+  listening = on;
+  $('mic').classList.toggle('on', on);
+  $('mic').textContent = on ? '■ Pausar (espacio)' : '▶ Escuchar (espacio)';
+  if (rec) { rec.abort(); rec = null; }
+  if (on) { rec = createRecognition(); rec.start(); $('status').textContent = '🎙 Escuchando…'; }
+}
+
+function toggleEditor() {
+  const editing = $('editor').hidden;
+  if (editing) { setListening(false); $('editor').value = text; }
+  else { text = $('editor').value.trim() || sample; localStorage.setItem('tp.text', text); render(); }
+  $('editor').hidden = !editing;
+  $('view').hidden = editing;
+  $('edit').textContent = editing ? '✔ Usar este texto' : '✎ Editar texto';
+  if (!editing) move(0);
+}
+
+function resize(by) {
+  size = Math.max(24, Math.min(110, size + by));
+  localStorage.setItem('tp.size', size);
+  $('view').style.setProperty('--size', size + 'px');
+  move(pos);
+}
+
+$('mic').onclick = () => setListening(!listening);
+$('restart').onclick = () => { move(0); restartRecognition(); };
+$('edit').onclick = toggleEditor;
+$('smaller').onclick = () => resize(-4);
+$('bigger').onclick = () => resize(4);
+$('place').onchange = e => { place = e.target.value; e.target.blur(); layout(); };
+$('narrower').onclick = () => { col = Math.max(25, col - 5); layout(); };
+$('wider').onclick = () => { col = Math.min(90, col + 5); layout(); };
+$('mirror').onclick = () => $('view').classList.toggle('mirror');
+document.addEventListener('keydown', e => {
+  if (!$('editor').hidden) return;
+  if (e.code === 'Space') { e.preventDefault(); setListening(!listening); }
+  else if (e.key === 'r' || e.key === 'R') $('restart').click();
+  else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); move(pos + 1); restartRecognition(); }
+  else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); move(pos - 1); restartRecognition(); }
+});
+// A focused button would also react to space.
+document.querySelectorAll('button').forEach(b => b.addEventListener('mouseup', () => b.blur()));
+
+render();
+resize(0);
+layout();
+</script>
+</body>
+</html>
